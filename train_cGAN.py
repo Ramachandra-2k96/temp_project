@@ -93,41 +93,30 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
         opt_D.zero_grad()
         
         with autocast('cuda'):
-            # 1. Real = (Noisy, Clean Identity)
-            real_pair = torch.cat((noisy, clean), dim=1)
-            
-            # 2. Fake = (Noisy, Fake Clean)
-            with torch.no_grad():
-                fake_clean_D = model.G(noisy)
-            fake_pair = torch.cat((noisy, fake_clean_D.detach()), dim=1)
-            
-            # 3. Mixing
-            # Calculate num_patches dynamically based on current batch input size
             B, C, H, W = noisy.shape
             patch_size = model.D.patch_embed.patch_size
             num_patches = (H // patch_size) * (W // patch_size)
-            
-            # Create coordinate-based mask with random swap rate for balanced training
-            mask = torch.zeros((B, num_patches), device=device)
-            
-            # Select random indices to swap (random between 0% and 100% of patches)
-            # This ensures D sees a variety of mixing ratios, including 100% real and 100% fake
-            ratio = torch.rand(1).item()
-            num_swap = int(num_patches * ratio)
-            
-            for b in range(noisy.size(0)):
-                idx = torch.randperm(num_patches, device=device)[:num_swap]
-                mask[b, idx] = 1.0
-            
-            # Forward D with mixing
-            # Output: [B, N, 1] logits
-            d_logits = model.D(real_pair, fake_pair, mask)
-            
-            # Loss (Standard BCE Loss instead of biased Focal Loss)
-            # Target is mask directly: 0 for Real, 1 for Fake
+
+            with torch.no_grad():
+                fake_clean_D = model.G(noisy)
+
+            # D inputs: context (noisy) + clean/fake directly
+            real_d_input = torch.cat((noisy, clean), dim=1)              # [B, 2, H, W]
+            fake_d_input = torch.cat((noisy, fake_clean_D.detach()), dim=1)  # [B, 2, H, W]
+
+            # Patch mask: 30-50% fake patch tokens per image
+            ratio = 0.3 + torch.rand(1).item() * 0.2
+            n_fake = int(num_patches * ratio)
+            mask_patch = torch.zeros(B, num_patches, device=device)
+            for b in range(B):
+                mask_patch[b, torch.randperm(num_patches, device=device)[:n_fake]] = 1.0
+
+            # D embeds both inputs into patch tokens, swaps the marked ones, predicts per-patch
+            d_logits = model.D(real_d_input, fake_d_input, mask_patch)  # [B, N, 1]
+
+            # Target: 1=fake token, 0=real token (matches mask_patch)
             loss_D = nn.functional.binary_cross_entropy_with_logits(
-                d_logits.squeeze(-1), 
-                mask
+                d_logits.squeeze(-1), mask_patch
             )
             
         scaler.scale(loss_D).backward()
@@ -147,40 +136,20 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
         opt_G.zero_grad()
         
         with autocast('cuda'):
-            # 1. Generate Fake
             fake_clean = model.G(noisy)
-            fake_pair_G = torch.cat((noisy, fake_clean), dim=1)
-            real_pair = torch.cat((noisy, clean), dim=1)
 
-            # 2. Create Mask (Random mixing for Generator training)
-            # We use the same random mixing strategy as the Discriminator
-            # to provide more localized, stable gradients.
-            mask_G = torch.zeros((noisy.size(0), num_patches), device=device)
-            
-            ratio_G = torch.rand(1).item()
-            num_swap_G = int(num_patches * ratio_G)
-            
-            for b in range(noisy.size(0)):
-                idx = torch.randperm(num_patches, device=device)[:num_swap_G]
-                mask_G[b, idx] = 1.0
-            
-            # 3. Forward D (Mix Real & Fake)
-            # D will see a mix of real and fake patches based on mask_G
-            d_logits_G = model.D(real_pair, fake_pair_G, mask_G)
-            
-            # 4. Generator Loss
-            # The Generator wants to FOOL the Discriminator.
-            # So for the swapped parts (mask=1), G wants D to predict 0 (Real).
-            # Target = All Zeros.
-            target_G = torch.zeros_like(mask_G)
-            
-            loss_G_GAN_raw = nn.functional.binary_cross_entropy_with_logits(
-                d_logits_G.squeeze(-1), 
-                target_G,
-                reduction='none'
+            # D inputs: context (noisy) + clean/fake directly
+            real_d_input = torch.cat((noisy, clean), dim=1)        # [B, 2, H, W]
+            fake_d_input_G = torch.cat((noisy, fake_clean), dim=1) # [B, 2, H, W]
+
+            # All patches are fake (mask = 1): G wants D to predict 0 (real) for all
+            mask_G = torch.ones(B, num_patches, device=device)
+            d_logits_G = model.D(real_d_input, fake_d_input_G, mask_G)  # [B, N, 1]
+
+            target_G = torch.zeros(B, num_patches, device=device)
+            loss_G_GAN = nn.functional.binary_cross_entropy_with_logits(
+                d_logits_G.squeeze(-1), target_G
             )
-            # Cast to float32 to prevent float16 overflow when summing over thousands of patches
-            loss_G_GAN = loss_G_GAN_raw.to(torch.float32).mean()
             
             # L1, SSIM, TV Losses
             loss_G_L1 = criterion_L1(fake_clean, clean) * LAMBDA_L1

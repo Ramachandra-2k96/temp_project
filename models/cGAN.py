@@ -79,8 +79,9 @@ class EdgeNeXtUNet(nn.Module):
         self.dec1 = make_decoder_block(feats[-4]*2, feats[-4], kernel_size=3, num_blocks=3, use_sdta=False, scales=2)
         
         # Final Output Projection
-        # x1 -> up -> final resolution (almost)
+        # x1 -> up0 (64->128) -> up_final (128->256)
         self.up0 = nn.ConvTranspose2d(feats[-4], feats[0], kernel_size=2, stride=2)
+        self.up_final = nn.ConvTranspose2d(feats[0], feats[0], kernel_size=2, stride=2)
         
         # We need to account for the concatenated original input image (in_ch)
         self.dec0 = nn.Sequential(
@@ -94,7 +95,7 @@ class EdgeNeXtUNet(nn.Module):
             self.up3, self.dec3,
             self.up2, self.dec2,
             self.up1, self.dec1,
-            self.up0, self.dec0
+            self.up0, self.up_final, self.dec0
         ]
         for mod in decoder_modules:
             mod.apply(self._init_weights)
@@ -121,49 +122,27 @@ class EdgeNeXtUNet(nn.Module):
         x1, x2, x3, x4 = features[0], features[1], features[2], features[3]
 
         # 2. Decoder
-        # Block 3
+        # Block 3: 8×8 → 16×16
         d3 = self.up3(x4)
-        if d3.shape[-2:] != x3.shape[-2:]:
-            d3 = F.interpolate(d3, size=x3.shape[-2:], mode="bilinear", align_corners=False)
         d3 = torch.cat([d3, x3], dim=1)
         d3 = self.dec3(d3)
-        
-        # Block 2
+
+        # Block 2: 16×16 → 32×32
         d2 = self.up2(d3)
-        if d2.shape[-2:] != x2.shape[-2:]:
-            d2 = F.interpolate(d2, size=x2.shape[-2:], mode="bilinear", align_corners=False)
         d2 = torch.cat([d2, x2], dim=1)
         d2 = self.dec2(d2)
-        
-        # Block 1
+
+        # Block 1: 32×32 → 64×64
         d1 = self.up1(d2)
-        if d1.shape[-2:] != x1.shape[-2:]:
-            d1 = F.interpolate(d1, size=x1.shape[-2:], mode="bilinear", align_corners=False)
         d1 = torch.cat([d1, x1], dim=1)
         d1 = self.dec1(d1)
-        
-        # Final Up (from stride 4 to stride 2)
-        d0 = self.up0(d1)
-        
-        # We need to concatenate the original input image features (stride 1) 
-        # to give the generator access to the sharp, unscaled original details.
-        # This is the missing skip connection!
-        if d0.shape[-2:] != x.shape[-2:]:
-            d0 = F.interpolate(d0, size=x.shape[-2:], mode="bilinear", align_corners=False)
-        
-        # Concatenate the original input (x) with the upsampled features (d0)
-        # x is [B, in_ch, H, W], d0 is [B, feats[0], H, W]
+
+        # Final Up: 64×64 → 128×128 → 256×256
+        d0 = self.up0(d1)       # 64×64 → 128×128
+        d0 = self.up_final(d0)  # 128×128 → 256×256
+
         d0 = torch.cat([d0, x], dim=1)
-        
-        # Process to output
-        out = self.dec0(d0)
-        
-        # Upsample to exact input size if needed (just in case of rounding errors)
-        if out.shape[-2:] != x.shape[-2:]:
-            out = F.interpolate(out, size=x.shape[-2:], mode="bilinear", align_corners=False)
-            
-        # Direct Reconstruction: Output is the Clean Image
-        return out
+        return self.dec0(d0)
 
 # --- ViT Discriminator ---
 
@@ -246,69 +225,48 @@ class ViTDiscriminator(nn.Module):
             if m.bias is not None:
                 nn.init.constant_(m.bias, 0)
 
-    def forward(self, x, x_fake=None, mask=None):
+    def forward(self, real_input, fake_input, mask):
         """
-        x: Real image [B, C, H, W]
-        x_fake: Fake image [B, C, H, W] (Optional, if provided, performs mixing)
-        mask: Binary mask [B, N] indicating which patches to swap (1=swap/fake, 0=keep/real). 
-              If None and x_fake provided, no mixing or handle differently.
+        Per-patch discriminator with patch-embedding-space mixing.
+        real_input: [B, C, H, W]  cat(noisy, clean)
+        fake_input:  [B, C, H, W]  cat(noisy, fake_clean)
+        mask:        [B, N]        1 = fake patch token, 0 = real patch token
+        Returns:     [B, N, 1]     per-patch logit (1=fake, 0=real)
         """
-        B, C, H, W = x.shape
-        
-        # Embed Real
-        x = self.patch_embed(x) # [B, N, D]
-        x = self.patch_norm(x)  # Apply missing normalization
-        _, N, D = x.shape
+        B, C, H, W = real_input.shape
 
-        # Positional Embedding (Handle varying sizes)
-        # Interpolate pos_embed to match current N
-        pos_embed = self.pos_embed[:, 1:, :] # Remove CLS token part from stored pos_embed
+        # --- Embed both inputs into patch token space ---
+        real_tokens = self.patch_embed(real_input)   # [B, N, D]
+        real_tokens = self.patch_norm(real_tokens)
+
+        fake_tokens = self.patch_embed(fake_input)   # [B, N, D]
+        fake_tokens = self.patch_norm(fake_tokens)
+
+        _, N, D = real_tokens.shape
+
+        # --- Mix at patch token level ---
+        # mask=1 → take fake token, mask=0 → take real token
+        m = mask.unsqueeze(-1).expand(B, N, D)       # [B, N, D]
+        x = real_tokens * (1.0 - m) + fake_tokens * m  # [B, N, D]
+
+        # --- Positional Embedding ---
+        pos_embed = self.pos_embed[:, 1:, :]
         pos_embed = self.interpolate_pos_encoding(pos_embed, N, H, W)
-        
-        # If x_fake is provided, we do the mixing strategy
-        if x_fake is not None:
-            # Embed Fake
-            x_f = self.patch_embed(x_fake) # [B, N, D]
-            x_f = self.patch_norm(x_f)     # Apply missing normalization
-            
-            if mask is not None:
-                # Expand mask for broadcasting: [B, N] -> [B, N, D]
-                # mask is 1 for patches that should be FAKE, 0 for REAL
-                m = mask.unsqueeze(-1).expand_as(x)
-                
-                # Mix: where mask is 1, take fake; where 0, take real
-                # Note: user said "swap real and fake image pieces inplace". 
-                # If we want a single mixed stream:
-                x = x * (1 - m) + x_f * m
-            else:
-                # If no mask provided but x_fake is, maybe just pass x (standard) or require mask?
-                # For now assume mask is always provided if x_fake is.
-                pass
 
-        # Add CLS token
+        # --- CLS token ---
         cls_tokens = self.cls_token.expand(B, -1, -1)
-        x = torch.cat((cls_tokens, x), dim=1) # [B, N+1, D]
-        
-        # Add Pos Embed (CLS + Interpolated Patches)
-        cls_pos = self.pos_embed[:, :1, :] # CLS pos embed
+        x = torch.cat((cls_tokens, x), dim=1)         # [B, N+1, D]
+        cls_pos = self.pos_embed[:, :1, :]
         x = x + torch.cat((cls_pos, pos_embed), dim=1)
 
-        # Transformer Blocks
-        for i, blk in enumerate(self.blocks):
+        # --- Transformer Blocks ---
+        for blk in self.blocks:
             x = blk(x)
-
         x = self.norm(x)
-        
-        # Prediction: instead of just CLS token, we want per-patch prediction?
-        # User said: "mode sholud preditc which pice of the image is fake and which pice of the image is real."
-        # So we need a dense output, not just CLS.
-        
-        # Remove CLS token for dense prediction
-        x_patches = x[:, 1:, :] # [B, N, D]
-        
-        # Helper head for dense prediction (reuse self.head since it maps D->1)
+
+        # --- Per-patch prediction (skip CLS token) ---
+        x_patches = x[:, 1:, :]    # [B, N, D]
         out = self.head(x_patches) # [B, N, 1]
-        
         return out
     
     def interpolate_pos_encoding(self, pos_embed, target_N, H, W):
@@ -364,34 +322,24 @@ if __name__ == "__main__":
     model = cGAN(in_ch=1, out_ch=1)
     
     # Dummy inputs
-    real_img = torch.randn(1, 1, 256, 256) # "Real" (target)
-    fake_img = torch.randn(1, 1, 256, 256) # "Fake" (generated)
-    
-    # cGAN inputs usually: (Condition + Real) or (Condition + Fake)
-    # The new discriminator logic mixes "Real Pair" and "Fake Pair" patches?
-    # Or just mixes the target/generated part?
-    # Assuming we pass the full concatenated tensors to D.
-    
-    # Let's say we have condition (input noisy)
     noisy = torch.randn(1, 1, 256, 256)
-    
-    # Real pair
+    real_img = torch.randn(1, 1, 256, 256)
+    fake_img = torch.randn(1, 1, 256, 256)
+
+    # Discriminator takes concatenated (condition, image) pairs
     real_pair = torch.cat([noisy, real_img], dim=1)
-    # Fake pair
     fake_pair = torch.cat([noisy, fake_img], dim=1)
-    
-    # Generate random mask for mixing
-    # PatchEmbed num_patches = (256//16)**2 = 256 patches
-    num_patches = model.D.patch_embed.num_patches
-    mask = torch.randint(0, 2, (1, num_patches)).float()
-    
+
     print(f"Input shape: {real_pair.shape}")
     
-    # Test Discriminator with mixing
-    # Note: ViTDiscriminator forward now expects (x, x_fake, mask)
-    d_out = model.D(real_pair, fake_pair, mask)
-    
-    print(f"Discriminator Output shape: {d_out.shape}") # Should be [1, num_patches, 1]
+    # Test Discriminator: patch-embedding-space mixing
+    real_d_input = torch.cat([noisy, real_img], dim=1)   # [1, 2, H, W]
+    fake_d_input = torch.cat([noisy, fake_img], dim=1)   # [1, 2, H, W]
+    num_patches = model.D.patch_embed.num_patches
+    mask = torch.randint(0, 2, (1, num_patches)).float()
+    d_out = model.D(real_d_input, fake_d_input, mask)
+
+    print(f"Discriminator Output shape: {d_out.shape}") # Should be [1, 256, 1]
     print("Dry run successful!")
 
     print("\n" + "="*50)
