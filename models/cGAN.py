@@ -79,8 +79,13 @@ class EdgeNeXtUNet(nn.Module):
         self.dec1 = make_decoder_block(feats[-4]*2, feats[-4], kernel_size=3, num_blocks=3, use_sdta=False, scales=2)
         
         # Final Output Projection
-        # x1 -> up0 (64->128) -> up_final (128->256)
+        # x1 -> up0 (64->128) -> dec_up0 (processes 128) -> up_final (128->256)
         self.up0 = nn.ConvTranspose2d(feats[-4], feats[0], kernel_size=2, stride=2)
+        
+        # Directly process the 128x128 resolution using a unified decoder block 
+        # (in_c=feats[0] since there's no encoder skip connection here)
+        self.dec_up0 = make_decoder_block(feats[0], feats[0], kernel_size=3, num_blocks=3, use_sdta=False, scales=2)
+        
         self.up_final = nn.ConvTranspose2d(feats[0], feats[0], kernel_size=2, stride=2)
         
         # We need to account for the concatenated original input image (in_ch)
@@ -95,7 +100,7 @@ class EdgeNeXtUNet(nn.Module):
             self.up3, self.dec3,
             self.up2, self.dec2,
             self.up1, self.dec1,
-            self.up0, self.up_final, self.dec0
+            self.up0, self.dec_up0, self.up_final, self.dec0
         ]
         for mod in decoder_modules:
             mod.apply(self._init_weights)
@@ -139,6 +144,7 @@ class EdgeNeXtUNet(nn.Module):
 
         # Final Up: 64×64 → 128×128 → 256×256
         d0 = self.up0(d1)       # 64×64 → 128×128
+        d0 = self.dec_up0(d0)   # Process pure spatial edges
         d0 = self.up_final(d0)  # 128×128 → 256×256
 
         d0 = torch.cat([d0, x], dim=1)
@@ -304,7 +310,7 @@ class ViTDiscriminator(nn.Module):
 # --- Full cGAN Model Wrapper ---
 
 class cGAN(nn.Module):
-    def __init__(self, in_ch=1, out_ch=1):
+    def __init__(self, in_ch=3, out_ch=3):
         super().__init__()
         # Generator: Input is Noisy -> Output Clean
         self.G = EdgeNeXtUNet(in_ch=in_ch, out_ch=out_ch)
@@ -312,7 +318,7 @@ class cGAN(nn.Module):
         # Discriminator: Conditional, so sees (Input, Output) concatenation
         # Input channels = in_ch + out_ch
         # Using ViTDiscriminator
-        self.D = ViTDiscriminator(in_chans=in_ch + out_ch, embed_dim=160, depth=6, num_heads=4)
+        self.D = ViTDiscriminator(in_chans=in_ch + out_ch, embed_dim=128, depth=10, num_heads=4)
     
     def forward(self, x):
         return self.G(x)

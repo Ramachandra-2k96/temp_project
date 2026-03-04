@@ -9,7 +9,6 @@ pipeline = AugraphyPipeline(
         InkBleed(p=0.4),
         BleedThrough(p=0.4),
         InkShifter(p=0.3),
-        Letterpress(p=0.3),
     ],
     paper_phase=[
         PaperFactory(p=0.5),

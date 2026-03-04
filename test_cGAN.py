@@ -18,8 +18,8 @@ except ImportError:
     sys.exit(1)
 
 # --- Configuration ---
-ROOT_DIR = "/home/ramachandra/Downloads/TCS_Docs/denoising-shabby-pages"
-CHECKPOINT_PATH = "checkpoints/cGAN/best.pth"
+ROOT_DIR = "/home/ramachandra/Downloads/TCS_Docs/DirtyDoc/denoising-shabby-pages"
+CHECKPOINT_PATH = "checkpoints/cGAN/latest.pth"
 OUTPUT_DIR = "test_results/cGAN"
 IMG_SIZE = (256, 256)
 BATCH_SIZE = 1

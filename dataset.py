@@ -93,7 +93,7 @@ from torchvision import transforms
 #         return input_tensor, gt_tensor
 
 class VintageDocumentDataset(Dataset):
-    def __init__(self, root_dir, image_size=(256, 256), split="train"):
+    def __init__(self, root_dir, image_size=(256, 256), split="train", color=False):
         """
         New Dataset class for the structure:
         root_dir/
@@ -110,6 +110,7 @@ class VintageDocumentDataset(Dataset):
         It attempts to adapt even if root_dir points to a specific subfolder (e.g. .../train).
         """
         self.image_size = image_size
+        self.color = color  # True -> RGB (3 ch), False -> Grayscale (1 ch)
         self.image_pairs = [] # List of (input_path, gt_path_str)
         
         # Determine paths
@@ -174,22 +175,22 @@ class VintageDocumentDataset(Dataset):
     def __getitem__(self, idx):
         inp_path, gt_path = self.image_pairs[idx]
         
+        mode = "RGB" if self.color else "L"
+        ch = 3 if self.color else 1
         try:
-            # Load images
-            # GT is Grayscale (L), Input is Grayscale (L)
-            input_image = Image.open(inp_path).convert("L")
-            gt_image = Image.open(gt_path).convert("L")
+            input_image = Image.open(inp_path).convert(mode)
+            gt_image = Image.open(gt_path).convert(mode)
         except Exception as e:
-            # Fallback
             print(f"Error loading {inp_path}: {e}")
-            return torch.zeros((1, *self.image_size)), torch.zeros((1, *self.image_size))
+            return torch.zeros((ch, *self.image_size)), torch.zeros((ch, *self.image_size))
 
         # Shared transforms (Resize -> Tensor -> Norm)
+        norm_mean = (0.5, 0.5, 0.5) if self.color else (0.5,)
+        norm_std  = (0.5, 0.5, 0.5) if self.color else (0.5,)
         transform = transforms.Compose([
             transforms.Resize(self.image_size),
             transforms.ToTensor(),
-            # Normalize to [-1, 1] for GANs (tanh output)
-            transforms.Normalize((0.5,), (0.5,))
+            transforms.Normalize(norm_mean, norm_std),
         ])
         
         input_tensor = transform(input_image)
@@ -206,17 +207,27 @@ if __name__ == "__main__":
     
     print(f"Testing root: {root}")
     
-    # Test Train
-    print("\n--- Testing Train Split ---")
-    ds_train = VintageDocumentDataset(root_dir=root, split="train")
+    # Test Train - Grayscale
+    print("\n--- Testing Train Split (Grayscale) ---")
+    ds_train = VintageDocumentDataset(root_dir=root, split="train", color=False)
     print(f"Train Dataset size: {len(ds_train)}")
     
     if len(ds_train) > 0:
         dl = DataLoader(ds_train, batch_size=2)
         inp, gt = next(iter(dl))
         print(f"Train Batch: Input {inp.shape}, GT {gt.shape}")
-        
+
+    # Test Train - Color
+    print("\n--- Testing Train Split (Color/RGB) ---")
+    ds_train_color = VintageDocumentDataset(root_dir=root, split="train", color=True)
+    print(f"Train Dataset size: {len(ds_train_color)}")
+
+    if len(ds_train_color) > 0:
+        dl = DataLoader(ds_train_color, batch_size=2)
+        inp, gt = next(iter(dl))
+        print(f"Train Batch: Input {inp.shape}, GT {gt.shape}")
+
     # Test Validate
     print("\n--- Testing Validate Split ---")
-    ds_val = VintageDocumentDataset(root_dir=root, split="validate")
+    ds_val = VintageDocumentDataset(root_dir=root, split="validate", color=False)
     print(f"Val Dataset size: {len(ds_val)}")

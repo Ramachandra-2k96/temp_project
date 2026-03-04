@@ -1,13 +1,11 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-import torchvision
 from torch.utils.data import DataLoader, random_split, Subset
 from torch.amp import autocast, GradScaler
 from tqdm import tqdm
 import os
 import sys
-import random
 from datetime import datetime
 
 # Local imports
@@ -30,7 +28,7 @@ LOG_FILE = "logs/cGAN_training_log.csv"
 
 # Hyperparameters
 IMG_SIZE = (256, 256)
-BATCH_SIZE = 2  # Adjust based on VRAM
+BATCH_SIZE = 4  # Adjust based on VRAM
 LEARNING_RATE_G = 2e-4
 LEARNING_RATE_D = 5e-5
 BETA1 = 0.5
@@ -39,7 +37,7 @@ EPOCHS = 200
 LAMBDA_L1 = 10.0 # Weight for L1 loss in generator
 LAMBDA_SSIM = 0.5 # SSIM weight
 LAMBDA_TV = 1e-4 # TV weight
-NUM_WORKERS = 6
+NUM_WORKERS = 8
 
 # Test Run config
 TEST_RUN = False    # Set to True manually or via logic below
@@ -101,8 +99,8 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
                 fake_clean_D = model.G(noisy)
 
             # D inputs: context (noisy) + clean/fake directly
-            real_d_input = torch.cat((noisy, clean), dim=1)              # [B, 2, H, W]
-            fake_d_input = torch.cat((noisy, fake_clean_D.detach()), dim=1)  # [B, 2, H, W]
+            real_d_input = torch.cat((noisy, clean), dim=1)              # [B, 6, H, W]
+            fake_d_input = torch.cat((noisy, fake_clean_D.detach()), dim=1)  # [B, 6, H, W]
 
             # Patch mask: 30-50% fake patch tokens per image
             ratio = 0.3 + torch.rand(1).item() * 0.2
@@ -114,9 +112,11 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
             # D embeds both inputs into patch tokens, swaps the marked ones, predicts per-patch
             d_logits = model.D(real_d_input, fake_d_input, mask_patch)  # [B, N, 1]
 
-            # Target: 1=fake token, 0=real token (matches mask_patch)
+            # Label smoothing: real targets = 0.0→0.1, fake targets = 1.0→0.9
+            # Prevents D from saturating (loss→0 gradient→0) which stops it learning
+            smooth_fake = mask_patch * 0.9 + (1 - mask_patch) * 0.1
             loss_D = nn.functional.binary_cross_entropy_with_logits(
-                d_logits.squeeze(-1), mask_patch
+                d_logits.squeeze(-1), smooth_fake
             )
             
         scaler.scale(loss_D).backward()
@@ -139,8 +139,8 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
             fake_clean = model.G(noisy)
 
             # D inputs: context (noisy) + clean/fake directly
-            real_d_input = torch.cat((noisy, clean), dim=1)        # [B, 2, H, W]
-            fake_d_input_G = torch.cat((noisy, fake_clean), dim=1) # [B, 2, H, W]
+            real_d_input = torch.cat((noisy, clean), dim=1)        # [B, 6, H, W]
+            fake_d_input_G = torch.cat((noisy, fake_clean), dim=1) # [B, 6, H, W]
 
             # All patches are fake (mask = 1): G wants D to predict 0 (real) for all
             mask_G = torch.ones(B, num_patches, device=device)
@@ -154,8 +154,7 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
             # L1, SSIM, TV Losses
             loss_G_L1 = criterion_L1(fake_clean, clean) * LAMBDA_L1
             
-            fake_clean_clamped = torch.clamp(fake_clean, -1, 1)
-            fake_clean_01 = (fake_clean_clamped + 1) / 2
+            fake_clean_01 = (torch.clamp(fake_clean, -1, 1) + 1) / 2
             clean_01 = (clean + 1) / 2
             
             loss_G_SSIM = ssim_loss(fake_clean_01, clean_01) * LAMBDA_SSIM
@@ -222,10 +221,10 @@ def main(limit_samples=None):
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     
     # 1. Dataset
-    ROOT_DIR = "/home/ramachandra/Downloads/TCS_Docs/denoising-shabby-pages"
+    ROOT_DIR = "/home/ramachandra/Downloads/TCS_Docs/DirtyDoc/denoising-shabby-pages"
     
-    train_ds = VintageDocumentDataset(root_dir=ROOT_DIR, split="train", image_size=IMG_SIZE)
-    val_ds = VintageDocumentDataset(root_dir=ROOT_DIR, split="validate", image_size=IMG_SIZE)
+    train_ds = VintageDocumentDataset(root_dir=ROOT_DIR, split="train", image_size=IMG_SIZE, color=False)
+    val_ds = VintageDocumentDataset(root_dir=ROOT_DIR, split="val", image_size=IMG_SIZE, color=False)
     
     # Check if datasets are empty
     if len(train_ds) == 0:
@@ -255,13 +254,15 @@ def main(limit_samples=None):
         steps_per_epoch = min(steps_per_epoch, limit_samples // BATCH_SIZE)
     total_steps = EPOCHS * steps_per_epoch
 
+    # final_div_factor=10000 collapses LR to ~2e-12 (model physically cannot update).
+    # Use 100 instead: final LR = max_lr / (div_factor * final_div_factor) = 2e-4 / 1000 = 2e-7
     scheduler_G = optim.lr_scheduler.OneCycleLR(
         opt_G, max_lr=LEARNING_RATE_G, total_steps=total_steps,
-        pct_start=0.1, anneal_strategy='cos', div_factor=10.0, final_div_factor=10000.0
+        pct_start=0.1, anneal_strategy='cos', div_factor=10.0, final_div_factor=100.0
     )
     scheduler_D = optim.lr_scheduler.OneCycleLR(
         opt_D, max_lr=LEARNING_RATE_D, total_steps=total_steps,
-        pct_start=0.1, anneal_strategy='cos', div_factor=10.0, final_div_factor=10000.0
+        pct_start=0.1, anneal_strategy='cos', div_factor=10.0, final_div_factor=100.0
     )
     
     # 4. Loss
