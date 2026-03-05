@@ -30,7 +30,7 @@ LOG_FILE = "logs/cGAN_training_log.csv"
 IMG_SIZE = (256, 256)
 BATCH_SIZE = 4  # Adjust based on VRAM
 LEARNING_RATE_G = 2e-4
-LEARNING_RATE_D = 5e-5
+LEARNING_RATE_D = 1e-4 # Made D scale closer to G to avoid mode collapse
 BETA1 = 0.5
 BETA2 = 0.999
 EPOCHS = 200
@@ -56,7 +56,7 @@ def set_requires_grad(nets, requires_grad=False):
             for param in net.parameters():
                 param.requires_grad = requires_grad
 
-def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D, scaler, epoch, scheduler_G=None, scheduler_D=None, limit_samples=None):
+def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D, scaler_G, scaler_D, epoch, scheduler_G=None, scheduler_D=None, limit_samples=None):
     model.train()
     
     total_batches = len(dataloader)
@@ -119,13 +119,14 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
                 d_logits.squeeze(-1), smooth_fake
             )
             
-        scaler.scale(loss_D).backward()
+        scaler_D.scale(loss_D).backward()
         
         # Gradient Clipping
-        scaler.unscale_(opt_D)
+        scaler_D.unscale_(opt_D)
         torch.nn.utils.clip_grad_norm_(model.D.parameters(), max_norm=1.0)
         
-        scaler.step(opt_D)
+        scaler_D.step(opt_D)
+        scaler_D.update() # Update D scaler immediately
         
         loss_D_item = loss_D.item()
         
@@ -162,23 +163,28 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
             
             loss_G = loss_G_GAN + loss_G_L1 + loss_G_SSIM + loss_G_TV 
             
-        scaler.scale(loss_G).backward()
+        scaler_G.scale(loss_G).backward()
         
         # Gradient Clipping
-        scaler.unscale_(opt_G)
+        scaler_G.unscale_(opt_G)
         torch.nn.utils.clip_grad_norm_(model.G.parameters(), max_norm=1.0)
         
-        scaler.step(opt_G)
+        scaler_G.step(opt_G)
         
         # Update scaler and step schedulers
-        scale_before = scaler.get_scale()
-        scaler.update() # Update scaler at end (covers both G and D)
-        scale_after = scaler.get_scale()
+        scale_G_before = scaler_G.get_scale()
+        scale_D_before = scaler_D.get_scale()
+        
+        scaler_G.update() 
+        
+        scale_G_after = scaler_G.get_scale()
+        scale_D_after = scaler_D.get_scale()
         
         # Only step schedulers if optimizers actually updated (no NaNs)
-        if scale_before <= scale_after:
-            if scheduler_D: scheduler_D.step()
-            if scheduler_G: scheduler_G.step()
+        if scale_D_before <= scale_D_after and scheduler_D:
+            scheduler_D.step()
+        if scale_G_before <= scale_G_after and scheduler_G:
+            scheduler_G.step()
         
         # Logging
         g_loss_total += loss_G.item()
@@ -270,7 +276,8 @@ def main(limit_samples=None):
     # Using standard L1 Loss instead of SmoothL1Loss to prevent blurry outputs
     criterion_L1 = nn.L1Loss()
     
-    scaler = GradScaler('cuda')
+    scaler_G = GradScaler('cuda')
+    scaler_D = GradScaler('cuda')
     
     # 5. Logging
     fieldnames = ['epoch', 'g_loss', 'd_loss', 'val_psnr', 'val_ssim', 'time']
@@ -314,7 +321,7 @@ def main(limit_samples=None):
         g_loss, d_loss = train_one_epoch(
              model, train_loader, 
              None, criterion_L1, # criterion_GAN is removed, using focal loss directly
-             opt_G, opt_D, scaler, 
+             opt_G, opt_D, scaler_G, scaler_D,
              epoch,
              scheduler_G, scheduler_D,
              limit_samples=limit_samples
