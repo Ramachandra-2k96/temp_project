@@ -43,60 +43,57 @@ class EdgeNeXtUNet(nn.Module):
 
         # --- Decoder Path (Symmetric/Reversed EdgeNeXt) ---
         
-        # Helper to create a storage block: [Reduction 1x1] -> [ConvEncoder x N] -> [SDTAEncoder (Optional)]
-        def make_decoder_block(in_c, out_c, kernel_size, num_blocks=1, use_sdta=True, num_heads=4, scales=2):
+        # Helper to create a storage block: [Reduction] -> [ConvEncoder x N] -> [SDTAEncoder (Optional)]
+        def make_decoder_block(in_c, out_c, kernel_size, num_blocks, use_sdta, num_heads, scales):
             layers = []
-            # 1. Reduction (2*C -> C) because of concatenation
+            
+            # 1. Reduction: 2*C -> C (or whatever the concatenated input is)
             layers.append(nn.Conv2d(in_c, out_c, kernel_size=1))
             
-            # 2. ConvEncoder Blocks (The base block)
-            # "n number of conv encoders" - Configurable depth
-            for _ in range(num_blocks):
-                layers.append(ConvEncoder(dim=out_c, kernel_size=kernel_size))
-            
-            # 3. SDTAEncoder (1 at the end, if requested)
-            if use_sdta:
-                # scales must be >= 2 for SDTAEncoder implementation provided
-                layers.append(SDTAEncoder(dim=out_c, num_heads=num_heads, scales=scales))
+            # 2. Replicate the Exact Equivalent Encoder Stages
+            for j in range(num_blocks):
+                # If use_sdta is true, the last block is an SDTAEncoder according to standard EdgeNeXt
+                if use_sdta and j == num_blocks - 1:
+                    layers.append(SDTAEncoder(dim=out_c, expan_ratio=4, scales=scales, use_pos_emb=False, num_heads=num_heads))
+                else:
+                    layers.append(ConvEncoder(dim=out_c, expan_ratio=4, kernel_size=kernel_size))
                 
             return nn.Sequential(*layers)
 
-        # Dec 3: Deepest stage (Matches Encoder Stage 2: K=7)
-        # x4 (deepest) -> up -> matches x3. Resolution is low (e.g. 16x16 or 32x32), kernel is large.
+        # Stage 3 bottleneck (Optional mirroring of deepest stage: dim=192, depth=3, k=9, sdta=True, scales=4)
+        # Since we want matching parameter counts, we strictly reproduce the depth of the encoder blocks here.
+        
+        # Bottleneck processing for x4 (feats[-1] which is 192)
+        # (Though conventional U-Net processes *after* upsampling, placing one here acts as a true bottleneck matching Stage 3)
+        self.dec4 = make_decoder_block(feats[-1], feats[-1], kernel_size=9, num_blocks=3, use_sdta=True, num_heads=4, scales=4)
+
+        # Dec 3: Deepest stage (Matches Encoder Stage 2: K=7, dim=100, depth=6, scales=3)
         self.up3 = nn.ConvTranspose2d(feats[-1], feats[-2], kernel_size=2, stride=2)
-        # Encoder Stage 2 depth is 9. We use fewer (e.g. 3) to save compute but >1 for "n conv encoders".
-        self.dec3 = make_decoder_block(feats[-2]*2, feats[-2], kernel_size=7, num_blocks=3, use_sdta=True, scales=2)
+        self.dec3 = make_decoder_block(feats[-2]*2, feats[-2], kernel_size=7, num_blocks=6, use_sdta=True, num_heads=4, scales=3)
         
-        # Dec 2: Middle stage (Matches Encoder Stage 1: K=5)
-        # x3 -> up -> matches x2. Resolution increases, kernel decreases.
+        # Dec 2: Middle stage (Matches Encoder Stage 1: K=5, dim=64, depth=3, scales=2)
         self.up2 = nn.ConvTranspose2d(feats[-2], feats[-3], kernel_size=2, stride=2)
-        self.dec2 = make_decoder_block(feats[-3]*2, feats[-3], kernel_size=5, num_blocks=3, use_sdta=True, scales=2)
+        self.dec2 = make_decoder_block(feats[-3]*2, feats[-3], kernel_size=5, num_blocks=3, use_sdta=True, num_heads=4, scales=2)
         
-        # Dec 1: Final feature stage (Matches Encoder Stage 0: K=3)
-        # x2 -> up -> matches x1. Resolution increases, kernel decreases.
-        # "no sdta at the end of the final upscale block"
+        # Dec 1: Final feature stage (Matches Encoder Stage 0: K=3, dim=32, depth=3)
         self.up1 = nn.ConvTranspose2d(feats[-3], feats[-4], kernel_size=2, stride=2)
-        self.dec1 = make_decoder_block(feats[-4]*2, feats[-4], kernel_size=3, num_blocks=3, use_sdta=False, scales=2)
+        self.dec1 = make_decoder_block(feats[-4]*2, feats[-4], kernel_size=3, num_blocks=3, use_sdta=False, num_heads=4, scales=2)
         
         # Final Output Projection
-        # x1 -> up0 (64->128) -> dec_up0 (processes 128) -> up_final (128->256)
         self.up0 = nn.ConvTranspose2d(feats[-4], feats[0], kernel_size=2, stride=2)
-        
-        # Directly process the 128x128 resolution using a unified decoder block 
-        # (in_c=feats[0] since there's no encoder skip connection here)
-        self.dec_up0 = make_decoder_block(feats[0], feats[0], kernel_size=3, num_blocks=3, use_sdta=False, scales=2)
-        
+        self.dec_up0 = make_decoder_block(feats[0], feats[0], kernel_size=3, num_blocks=3, use_sdta=False, num_heads=4, scales=2)
         self.up_final = nn.ConvTranspose2d(feats[0], feats[0], kernel_size=2, stride=2)
         
         # We need to account for the concatenated original input image (in_ch)
         self.dec0 = nn.Sequential(
-            ConvEncoder(dim=feats[0] + in_ch, kernel_size=3), # Consistent K=3 (small) for high res
-            nn.Conv2d(feats[0] + in_ch, feats[0]//2, 3, padding=1), nn.ReLU(True), # Standard tail
+            ConvEncoder(dim=feats[0] + in_ch, kernel_size=3),
+            nn.Conv2d(feats[0] + in_ch, feats[0]//2, 3, padding=1), nn.ReLU(True),
             nn.Conv2d(feats[0]//2, out_ch, 1)
         )
 
         # Initialize decoder weights
         decoder_modules = [
+            self.dec4,
             self.up3, self.dec3,
             self.up2, self.dec2,
             self.up1, self.dec1,
@@ -123,12 +120,14 @@ class EdgeNeXtUNet(nn.Module):
         x_in = x.repeat(1, 3, 1, 1) if self.repeat_gray else x
         features = self.backbone(x_in)
         
-        # Usually 4 features: stride 4, 8, 16, 32
         x1, x2, x3, x4 = features[0], features[1], features[2], features[3]
 
         # 2. Decoder
+        # Bottleneck (Match Stage 3)
+        d4 = self.dec4(x4)
+
         # Block 3: 8×8 → 16×16
-        d3 = self.up3(x4)
+        d3 = self.up3(d4)
         d3 = torch.cat([d3, x3], dim=1)
         d3 = self.dec3(d3)
 

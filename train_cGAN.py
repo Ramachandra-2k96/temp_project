@@ -153,7 +153,26 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
             )
             
             # L1, SSIM, TV Losses
+            # 1. Standard L1 Loss (Global baseline so the model learns everywhere)
             loss_G_L1 = criterion_L1(fake_clean, clean) * LAMBDA_L1
+            
+            # 2. Gradient-Based Edge Tracking 
+            # This identifies edges (like text) based on structural changes in the local neighborhood
+            # rather than pixel intensity, naturally supporting both black-on-white and white-on-black.
+            with torch.no_grad():
+                # Compute image gradients (Sobel-like) to find edges
+                dx = torch.abs(clean[:, :, :, 1:] - clean[:, :, :, :-1])
+                dy = torch.abs(clean[:, :, 1:, :] - clean[:, :, :-1, :])
+                
+                # Pad to keep original dimensions
+                dx = torch.nn.functional.pad(dx, (0, 1, 0, 0))
+                dy = torch.nn.functional.pad(dy, (0, 0, 0, 1))
+                
+                # Create an edge map: strong gradients = 1.0 (text bounds), flat areas = 0.0 (paper)
+                edge_map = torch.clamp(dx + dy, 0.0, 1.0)
+                
+            # Add an extra directional penalty for structural edge mismatches (focuses on text strokes)
+            loss_G_edges = torch.mean(torch.abs(fake_clean - clean) * edge_map) * (LAMBDA_L1 * 5.0)
             
             fake_clean_01 = (torch.clamp(fake_clean, -1, 1) + 1) / 2
             clean_01 = (clean + 1) / 2
@@ -161,7 +180,8 @@ def train_one_epoch(model, dataloader, criterion_GAN, criterion_L1, opt_G, opt_D
             loss_G_SSIM = ssim_loss(fake_clean_01, clean_01) * LAMBDA_SSIM
             loss_G_TV = tv_loss(fake_clean) * LAMBDA_TV
             
-            loss_G = loss_G_GAN + loss_G_L1 + loss_G_SSIM + loss_G_TV 
+            # Sum up global L1 + structure-specific L1 addition + others
+            loss_G = loss_G_GAN + loss_G_L1 + loss_G_edges + loss_G_SSIM + loss_G_TV 
             
         scaler_G.scale(loss_G).backward()
         
@@ -227,7 +247,7 @@ def main(limit_samples=None):
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     
     # 1. Dataset
-    ROOT_DIR = "/home/ramachandra/Downloads/TCS_Docs/DirtyDoc/denoising-shabby-pages"
+    ROOT_DIR = "/home/ramachandra/Desktop/temp_project/images"
     
     train_ds = VintageDocumentDataset(root_dir=ROOT_DIR, split="train", image_size=IMG_SIZE, color=False)
     val_ds = VintageDocumentDataset(root_dir=ROOT_DIR, split="val", image_size=IMG_SIZE, color=False)
