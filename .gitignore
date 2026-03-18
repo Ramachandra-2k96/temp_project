@@ -18,3 +18,5 @@ pdfs
 *_cache
 
 images
+*results
+*logs*

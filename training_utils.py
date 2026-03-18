@@ -52,15 +52,23 @@ def ssim_loss(img1, img2, window_size=11, size_average=True):
     else:
         return 1 - ssim_map.mean(1).mean(1).mean(1)
 
-def tv_loss(img):
+def stroke_aware_loss(pred, target):
     """
-    Compute Total Variation Loss to smooth background (reduce salt/pepper noise).
+    Stroke-aware structural loss.
+    Detects stroke structure in the GT via a Laplacian filter, then computes
+    a weighted L1 where errors inside/near strokes are penalised more heavily.
+    pred, target: [B, C, H, W] in range [-1, 1]
     """
-    # Cast to float32 to prevent float16 overflow during summation/mean
-    img = img.to(torch.float32)
-    h_tv = torch.pow((img[:,:,1:,:]-img[:,:,:-1,:]), 2).mean()
-    w_tv = torch.pow((img[:,:,:,1:]-img[:,:,:,:-1]), 2).mean()
-    return h_tv + w_tv
+    C = target.shape[1]
+    lap_k = torch.tensor(
+        [[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]],
+        dtype=target.dtype, device=target.device
+    ).view(1, 1, 3, 3).expand(C, 1, 3, 3).contiguous()
+
+    stroke_map = F.conv2d(target, lap_k, padding=1, groups=C).abs()
+    stroke_map = stroke_map / (stroke_map.amax(dim=[2, 3], keepdim=True).clamp(min=1e-4))
+
+    return F.l1_loss(pred * (1.0 + stroke_map), target * (1.0 + stroke_map))
 
 class CSVLogger:
     def __init__(self, filepath, fieldnames):
